@@ -5,7 +5,8 @@ tempo contínuo em segundos. Isso torna as regras 100% testáveis com entradas s
 """
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from itertools import permutations
 from typing import List, Optional, Tuple
 
 
@@ -25,6 +26,33 @@ def razao_pinca(mao) -> float:
     dist_pinca = dist(mao[4], mao[8])
     tam_mao = max(dist(mao[0], mao[9]), 1e-5)
     return dist_pinca / tam_mao
+
+
+class IdentificadorMaos:
+    """Mantém os índices dos cursores quando o detector troca a ordem das mãos."""
+
+    def __init__(self, quantidade, tolerancia=0.40):
+        self.trilhas = [None] * quantidade
+        self.tolerancia = tolerancia
+
+    def associar(self, maos, t):
+        centros = [tuple(sum(float(mao[k][eixo]) for k in (0, 5, 9, 17)) / 4
+                        for eixo in (0, 1)) for mao in maos]
+        for i, trilha in enumerate(self.trilhas):
+            if trilha is not None and t - trilha[1] > self.tolerancia:
+                self.trilhas[i] = None
+
+        def custo(indices):
+            return sum(dist(centro, self.trilhas[i][0]) if self.trilhas[i] else
+                       2.5 * max(1, dist(mao[0], mao[9]))
+                       for i, centro, mao in zip(indices, centros, maos))
+
+        indices = min(permutations(range(len(self.trilhas)), len(maos)), key=custo)
+        associadas = [None] * len(self.trilhas)
+        for i, mao, centro in zip(indices, maos, centros):
+            associadas[i] = mao
+            self.trilhas[i] = (centro, t)
+        return associadas
 
 
 @dataclass
@@ -48,11 +76,12 @@ class Peca:
     animando: bool = False
     alvo_anim_x: float = 0.0
     alvo_anim_y: float = 0.0
+    rotacao: int = 0
 
-    def contem_ponto(self, px: float, py: float) -> bool:
+    def contem_ponto(self, px: float, py: float, escala: float = 1.0) -> bool:
         """Verifica se o ponto (px, py) está dentro dos limites da peça."""
-        meia_largura = self.largura / 2.0
-        meia_altura = self.altura / 2.0
+        largura, altura = (self.altura, self.largura) if self.rotacao % 180 else (self.largura, self.altura)
+        meia_largura, meia_altura = largura * escala / 2, altura * escala / 2
         return (self.x - meia_largura <= px <= self.x + meia_largura and
                 self.y - meia_altura <= py <= self.y + meia_altura)
 
@@ -110,14 +139,18 @@ class CursorMao:
         self.razao_atual: float = 1.0
         self.ativa: bool = False
         self.detectada: bool = False
+        self.fechou = False
+        self.girou = False
+        self._medio_fechado = False
 
     def atualizar(self, ponto_bruto: Optional[Tuple[float, float]],
-                  razao: Optional[float], t: float) -> Tuple[bool, bool]:
+                  razao: Optional[float], t: float, razao_medio: float = 1.0) -> Tuple[bool, bool]:
         """Atualiza a posição suavizada e o estado da pinça.
 
         Retorna:
             (acabou_de_fechar, acabou_de_abrir)
         """
+        self.fechou = self.girou = False
         acabou_de_fechar = False
         acabou_de_abrir = False
         self.detectada = ponto_bruto is not None and razao is not None
@@ -125,6 +158,7 @@ class CursorMao:
         if ponto_bruto is None or razao is None:
             if t - self._ultimo_t_visto > self.tolerancia_perda_s:
                 self.ativa = False
+                self._medio_fechado = False
                 self.pos = None
                 self._quadros_fechados = 0
                 self._quadros_abertos = 0
@@ -165,6 +199,12 @@ class CursorMao:
             self._quadros_fechados = 0
             self._quadros_abertos = 0
 
+        self.fechou = acabou_de_fechar
+        if razao_medio > 0.50:
+            self._medio_fechado = False
+        elif razao_medio < 0.30 and not self._medio_fechado:
+            self._medio_fechado = True
+            self.girou = self.pinçando and not self.fechou
         return acabou_de_fechar, acabou_de_abrir
 
 
@@ -240,10 +280,16 @@ class JogoQuebraCabeca:
     """Gerenciador de regras, peças, tabuleiro, fases e máquina de estados do jogo."""
 
     def __init__(self, largura_tela: int = 960, altura_tela: int = 540,
-                 fases: Optional[List[DefinicaoFase]] = None, seed: Optional[int] = None):
+                 fases: Optional[List[DefinicaoFase]] = None, seed: Optional[int] = None,
+                 rotacionar: bool = False, fotos: bool = False):
         self.w = largura_tela
         self.h = altura_tela
         self.fases = fases or FASES_PADRAO
+        self.rotacionar = rotacionar
+        self.fotos = fotos
+        self.acao_pendente = None
+        self.eventos_sonoros = []
+        self.ativas = {}
         self.rng = random.Random(seed)
 
         self.fase_idx: int = 0
@@ -258,12 +304,16 @@ class JogoQuebraCabeca:
         self.pecas: List[Peca] = []
         self.slots: List[Slot] = []
         self.particulas: List[Particula] = []
-        self.peca_ativa: Optional[Peca] = None
 
         # Geometria do tabuleiro e bandeja
         self._definir_geometria()
         self._criar_botoes()
         self.iniciar_fase(0)
+
+    @property
+    def peca_ativa(self):
+        """Peça da primeira mão, para os chamadores do modo individual."""
+        return self.ativas.get(0)
 
     def _definir_geometria(self):
         """Define as áreas do tabuleiro alvo e da bandeja de peças."""
@@ -282,13 +332,20 @@ class JogoQuebraCabeca:
 
     def _criar_botoes(self):
         """Inicializa os botões virtuais interativos no topo e rodapé."""
-        bw, bh = 130, 42
+        bw, bh = min(130, self.w * 0.14), 38
         y_topo = 18
+        itens = [
+            ("embaralhar", "Embaralhar"),
+            ("reiniciar", "Reiniciar"),
+            ("dica", "Dica [H]"),
+        ]
+        if self.fotos:
+            itens.extend([("capturar", "Capturar [C]"), ("carregar", "Carregar [O]")])
+        itens.append(("proxima", "Próxima [N]"))
         self.botoes = [
-            BotaoVirtual("dica", "Dica [H]", self.w * 0.50 - bw / 2, y_topo, bw, bh),
-            BotaoVirtual("embaralhar", "Embaralhar", self.w * 0.06, y_topo, bw, bh),
-            BotaoVirtual("reiniciar", "Reiniciar", self.w * 0.06 + bw + 15, y_topo, bw, bh),
-            BotaoVirtual("proxima", "Próxima Fase >>", self.w - 195, y_topo, 180, bh),
+            BotaoVirtual(acao, rotulo, self.w * 0.02 + i * (bw + self.w * 0.012),
+                         y_topo, bw, bh)
+            for i, (acao, rotulo) in enumerate(itens)
         ]
 
     @property
@@ -303,7 +360,8 @@ class JogoQuebraCabeca:
         self.pecas_encaixadas = 0
         self.tempo_fase = 0.0
         self.mostrar_dica = False
-        self.peca_ativa = None
+        self.ativas.clear()
+        self.raio_snap = min(55.0, self.tabuleiro_tamanho / max(fase.linhas, fase.colunas) * 0.46)
         self.particulas.clear()
 
         linhas, colunas = fase.linhas, fase.colunas
@@ -341,12 +399,27 @@ class JogoQuebraCabeca:
                     origem_y=by,
                     encaixada=False,
                     segurada=False,
+                    rotacao=self.rng.choice((90, 180, 270)) if self.rotacionar else 0,
                 ))
                 peca_id += 1
 
     def _gerar_posicoes_bandeja(self, total_pecas: int, largura_p: float, altura_p: float) -> List[Tuple[float, float]]:
         """Distribui as peças na bandeja esquerda de forma organizada e com leve jitter estético."""
         posicoes = []
+        if self.rotacionar:
+            # Uma célula por peça, com tamanho reduzido na bandeja para caber 5×5.
+            fase = self.fase_atual
+            colunas = fase.colunas
+            passo_x = (self.bandeja_x_max - self.bandeja_x_min) / colunas
+            passo_y = (self.bandeja_y_max - self.bandeja_y_min) / fase.linhas
+            posicoes = [
+                (self.bandeja_x_min + (c + 0.5) * passo_x,
+                 self.bandeja_y_min + (l + 0.5) * passo_y)
+                for l in range(fase.linhas) for c in range(colunas)
+            ]
+            self.rng.shuffle(posicoes)
+            return posicoes[:total_pecas]
+
         # Organiza em uma grade de bandeja de 2 ou 3 colunas
         cols_bandeja = 2 if total_pecas <= 6 else 3
         linhas_bandeja = math.ceil(total_pecas / cols_bandeja)
@@ -383,7 +456,11 @@ class JogoQuebraCabeca:
             p.alvo_anim_y = ny
 
     def atualizar(self, cursor: CursorMao, t: float, dt: float):
+        self.atualizar_maos([cursor], t, dt)
+
+    def atualizar_maos(self, cursores, t, dt):
         """Avança o ciclo principal de lógica: pinça, arrasto, encaixe, animações e botões."""
+        self.eventos_sonoros.clear()
         if self.estado == "jogando":
             self.tempo_fase += dt
             self.tempo_total += dt
@@ -406,64 +483,66 @@ class JogoQuebraCabeca:
             if t - part.t0 > part.duracao:
                 self.particulas.remove(part)
 
-        # 3. Interação com Botões Virtuais
-        pos_botao = cursor.pos if cursor.detectada and self.peca_ativa is None else None
-        if pos_botao is None:
-            for btn in self.botoes:
-                btn.atualizar(None, False, dt)
-        else:
-            acabou_de_fechar = (cursor.pinçando and self.peca_ativa is None and
-                                getattr(cursor, "_quadros_fechados", 0) == cursor.debounce_quadros)
-            for btn in self.botoes:
-                # O botão de próxima fase só funciona se a fase foi concluída
-                if btn.id == "proxima" and self.estado != "fase_concluida":
+        livres = [(i, cursor) for i, cursor in enumerate(cursores)
+                  if cursor.detectada and i not in self.ativas]
+        for botao in self.botoes:
+            if botao.id == "proxima" and self.estado != "fase_concluida":
+                botao.atualizar(None, False, dt)
+                continue
+            sobre = [cursor for _, cursor in livres if botao.contem_ponto(*cursor.pos)]
+            cursor = next((c for c in sobre if c.fechou), sobre[0] if sobre else None)
+            if botao.atualizar(cursor.pos if cursor else None, bool(cursor and cursor.fechou), dt):
+                self._executar_acao_botao(botao.id)
+                return
+
+        for i, cursor in enumerate(cursores):
+            peca = self.ativas.get(i)
+            if peca is not None:
+                if not cursor.ativa or not cursor.pinçando:
+                    del self.ativas[i]
+                    peca.segurada = False
+                    self._tentar_encaixar(peca, t, i, encaixar=cursor.ativa or not self.rotacionar)
+                elif cursor.detectada:
+                    px, py = cursor.pos
+                    anterior = (peca.x, peca.y)
+                    peca.x, peca.y = px + peca.offset_x, py + peca.offset_y
+                    if self.rotacionar and cursor.girou:
+                        peca.rotacao = (peca.rotacao + 90) % 360
+                    if dist(anterior, (peca.x, peca.y)) > 1:
+                        self.eventos_sonoros.append(("arrastar", i, peca.x))
+                continue
+
+            if not cursor.detectada or not cursor.pinçando:
+                continue
+            px, py = cursor.pos
+            if any(b.contem_ponto(px, py) for b in self.botoes
+                   if b.id != "proxima" or self.estado == "fase_concluida"):
+                continue
+            for peca in reversed(self.pecas):
+                if peca.encaixada or peca.segurada or not peca.contem_ponto(px, py, self.escala_peca(peca)):
                     continue
-                if btn.atualizar(pos_botao, acabou_de_fechar, dt):
-                    self._executar_acao_botao(btn.id)
-                    return
+                self.ativas[i] = peca
+                peca.segurada = True
+                peca.animando = False
+                peca.offset_x, peca.offset_y = peca.x - px, peca.y - py
+                self.pecas.remove(peca)
+                self.pecas.append(peca)
+                self.eventos_sonoros.append(("pegar", i, peca.x))
+                break
 
-        # 4. Comportamento se a mão for perdida durante o arrasto
-        if not cursor.ativa:
-            if self.peca_ativa is not None:
-                self.peca_ativa.segurada = False
-                self._tentar_encaixar(self.peca_ativa, t)
-                self.peca_ativa = None
-            return
+    def escala_peca(self, peca):
+        if peca.encaixada or peca.segurada or not self.rotacionar:
+            return 1.06 if peca.segurada else 1.0
+        fase = self.fase_atual
+        celula = min((self.bandeja_x_max - self.bandeja_x_min) / fase.colunas,
+                     (self.bandeja_y_max - self.bandeja_y_min) / fase.linhas)
+        return min(1.0, 0.90 * celula / max(peca.largura, peca.altura))
 
-        # 5. Lógica de Pegar e Arrastar com a Pinça
-        px, py = cursor.pos
-
-        # Se já está segurando uma peça
-        if self.peca_ativa is not None:
-            if cursor.pinçando:
-                # Segue o movimento da mão suavemente
-                self.peca_ativa.x = px + self.peca_ativa.offset_x
-                self.peca_ativa.y = py + self.peca_ativa.offset_y
-            else:
-                # Mão abriu: SOLTA a peça!
-                self.peca_ativa.segurada = False
-                self._tentar_encaixar(self.peca_ativa, t)
-                self.peca_ativa = None
-
-        # Se NÃO está segurando peça e acabou de fechar a pinça
-        elif cursor.pinçando:
-            # Procura por peças livres sob o cursor (da última renderizada para a primeira)
-            for p in reversed(self.pecas):
-                if not p.encaixada and p.contem_ponto(px, py):
-                    self.peca_ativa = p
-                    p.segurada = True
-                    p.animando = False
-                    p.offset_x = p.x - px
-                    p.offset_y = p.y - py
-                    # Coloca a peça no final da lista para desenhá-la no topo (Z-order)
-                    self.pecas.remove(p)
-                    self.pecas.append(p)
-                    break
-
-    def _tentar_encaixar(self, peca: Peca, t: float):
+    def _tentar_encaixar(self, peca: Peca, t: float, mao=0, encaixar=True):
         """Verifica se a peça solta está suficientemente perto do slot correto (Snap Magnético)."""
         d = peca.distancia_ao_slot()
-        if d <= self.raio_snap:
+        if encaixar and peca.rotacao == 0 and d <= self.raio_snap:
+            self.eventos_sonoros.append(("encaixar", mao, peca.slot_x))
             # ENCAIXE PERFEITO!
             peca.x = peca.slot_x
             peca.y = peca.slot_y
@@ -525,7 +604,9 @@ class JogoQuebraCabeca:
 
     def _executar_acao_botao(self, botao_id: str):
         """Executa a ação correspondente ao botão acionado."""
-        if botao_id == "dica":
+        if botao_id in ("capturar", "carregar"):
+            self.acao_pendente = botao_id
+        elif botao_id == "dica":
             self.mostrar_dica = not self.mostrar_dica
         elif botao_id == "embaralhar":
             self.embaralhar_pecas_soltas()
@@ -534,4 +615,3 @@ class JogoQuebraCabeca:
         elif botao_id == "proxima":
             if self.fase_idx + 1 < len(self.fases):
                 self.iniciar_fase(self.fase_idx + 1)
-

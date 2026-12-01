@@ -58,7 +58,12 @@ class GerenciadorPecasVisuais:
     def __init__(self, pasta_assets: Path = PASTA_ASSETS):
         self.pasta = pasta_assets
         self.imagens_base: Dict[str, np.ndarray] = {}
-        self.recortes_pecas: Dict[Tuple[str, int, int, int, int], np.ndarray] = {}
+        self.recortes_pecas = {}
+
+    def definir_foto(self, imagem):
+        self.imagens_base["foto"] = imagem
+        self.recortes_pecas = {chave: recorte for chave, recorte in self.recortes_pecas.items()
+                               if chave[0] != "foto"}
 
     def _carregar_imagem(self, nome: str) -> np.ndarray:
         if nome not in self.imagens_base:
@@ -77,7 +82,7 @@ class GerenciadorPecasVisuais:
                            total_l: int, total_c: int,
                            largura_saida: int, altura_saida: int) -> np.ndarray:
         """Retorna o recorte exato da peça com acabamento biselado nas bordas."""
-        chave = (img_nome, l, c, largura_saida, altura_saida)
+        chave = (img_nome, l, c, total_l, total_c, largura_saida, altura_saida)
         if chave in self.recortes_pecas:
             return self.recortes_pecas[chave]
 
@@ -161,9 +166,8 @@ def desenhar_tabuleiro(quadro: np.ndarray, jogo: JogoQuebraCabeca, gerenciador: 
         sx1 = int(round(s.x + s.largura / 2.0))
         sy1 = int(round(s.y + s.altura / 2.0))
         cv2.rectangle(quadro, (sx0, sy0), (sx1, sy1), (80, 100, 120), 1, cv2.LINE_AA)
-        peca = jogo.peca_ativa
-        if (peca is not None and peca.linha == s.linha and peca.coluna == s.coluna
-                and peca.distancia_ao_slot() <= jogo.raio_snap):
+        if any(p.linha == s.linha and p.coluna == s.coluna and p.rotacao == 0
+               and p.distancia_ao_slot() <= jogo.raio_snap for p in jogo.ativas.values()):
             cv2.rectangle(quadro, (sx0 + 3, sy0 + 3), (sx1 - 3, sy1 - 3),
                           (80, 255, 120), 4, cv2.LINE_AA)
 
@@ -174,7 +178,7 @@ def desenhar_tabuleiro(quadro: np.ndarray, jogo: JogoQuebraCabeca, gerenciador: 
 
 
 def desenhar_pecas(quadro: np.ndarray, jogo: JogoQuebraCabeca,
-                   gerenciador: GerenciadorPecasVisuais, cursor_pos: Optional[Tuple[float, float]]):
+                   gerenciador: GerenciadorPecasVisuais, cursores):
     """Renderiza todas as peças com sombras, destaques de hover e relevo."""
     fase = jogo.fase_atual
     w_quadro, h_quadro = quadro.shape[1], quadro.shape[0]
@@ -186,14 +190,16 @@ def desenhar_pecas(quadro: np.ndarray, jogo: JogoQuebraCabeca,
                                                 fase.linhas, fase.colunas, pw, ph)
 
         # Se a peça estiver sendo segurada, aplica leve zoom e sombra projetada
-        escala = 1.06 if p.segurada else 1.0
-        desenho_w = int(round(pw * escala))
-        desenho_h = int(round(ph * escala))
+        recorte = np.rot90(recorte, -(p.rotacao // 90))
+        ph, pw = recorte.shape[:2]
+        escala = jogo.escala_peca(p)
+        desenho_w = max(1, int(round(pw * escala)))
+        desenho_h = max(1, int(round(ph * escala)))
 
         if escala != 1.0:
             sprite = cv2.resize(recorte, (desenho_w, desenho_h), interpolation=cv2.INTER_LINEAR)
         else:
-            sprite = recorte
+            sprite = np.ascontiguousarray(recorte)
 
         cx, cy = int(round(p.x)), int(round(p.y))
         x0 = cx - desenho_w // 2
@@ -232,8 +238,8 @@ def desenhar_pecas(quadro: np.ndarray, jogo: JogoQuebraCabeca,
             quadro[ry0:ry1, rx0:rx1] = mistura.astype(np.uint8)
 
             # 3. Contornos visuais de status
-            is_hover = (cursor_pos is not None and not p.encaixada and not p.segurada and
-                        p.contem_ponto(*cursor_pos))
+            is_hover = (not p.encaixada and not p.segurada and
+                        any(pos is not None and p.contem_ponto(*pos, escala) for pos in cursores))
 
             if p.encaixada:
                 # Contorno verde sutil indicando peça travada no lugar certo
@@ -282,7 +288,7 @@ def desenhar_botoes(quadro: np.ndarray, botoes: List[BotaoVirtual], texto: Texto
 
 
 def desenhar_cursor_mao(quadro: np.ndarray, cursor_pos: Optional[Tuple[float, float]],
-                        pinçando: bool, segurando_peca: bool, razao: float):
+                        pinçando: bool, segurando_peca: bool, razao: float, jogador=1):
     """Desenha o cursor estilizado no ponto de pega entre os dedos."""
     if cursor_pos is None:
         return
@@ -301,11 +307,14 @@ def desenhar_cursor_mao(quadro: np.ndarray, cursor_pos: Optional[Tuple[float, fl
         cv2.line(quadro, (cx - 18, cy), (cx + 18, cy), cor_cursor, 2, cv2.LINE_AA)
         cv2.line(quadro, (cx, cy - 18), (cx, cy + 18), cor_cursor, 2, cv2.LINE_AA)
     else:
-        cor_cursor = (80, 240, 100)
+        cor_cursor = (80, 240, 100) if jogador == 1 else (255, 185, 100)
         raio = 18
         cv2.circle(quadro, (cx, cy), raio, (20, 20, 20), 4, cv2.LINE_AA)
         cv2.circle(quadro, (cx, cy), raio, cor_cursor, 2, cv2.LINE_AA)
         cv2.circle(quadro, (cx, cy), 4, cor_cursor, -1, cv2.LINE_AA)
+
+    cv2.putText(quadro, str(jogador), (cx + 20, cy - 10), cv2.FONT_HERSHEY_SIMPLEX,
+                0.5, (255, 255, 255), 1, cv2.LINE_AA)
 
 
 def desenhar_hud_completo(quadro: np.ndarray, jogo: JogoQuebraCabeca, texto: TextoRender,
@@ -316,11 +325,11 @@ def desenhar_hud_completo(quadro: np.ndarray, jogo: JogoQuebraCabeca, texto: Tex
     fase = jogo.fase_atual
 
     # Painel superior com título, tempo e pontuação
-    texto.add(fase.titulo, (w // 2, 28), tamanho=24, cor=(255, 255, 255), ancora="mm", negrito=True)
+    texto.add(fase.titulo, (w * 0.02, 62), tamanho=20, cor=(255, 255, 255), ancora="la", negrito=True)
 
     # Status de Peças Encaixadas
     total_p = len(jogo.pecas)
-    texto.add(f"Encaixadas: {jogo.pecas_encaixadas}/{total_p}", (w * 0.72, jogo.tabuleiro_y0 - 24),
+    texto.add(f"Encaixadas: {jogo.pecas_encaixadas}/{total_p}", (w * 0.72, jogo.tabuleiro_y0 - 16),
               tamanho=20, cor=(100, 230, 255), ancora="mm", negrito=True)
 
     # Cronômetro e Pontos
@@ -354,11 +363,14 @@ def desenhar_hud_completo(quadro: np.ndarray, jogo: JogoQuebraCabeca, texto: Tex
         sub_msg = "Clique em Próxima Fase" if jogo.estado == "fase_concluida" else f"Pontuação Final: {jogo.pontos}"
         texto.add(sub_msg, (cx, cy + 20), tamanho=19, cor=(200, 255, 220), ancora="mm", negrito=False)
 
+    if jogo.rotacionar:
+        texto.add("Para girar 90°, mantenha a pinça e toque o polegar com o dedo médio.",
+                  (w / 2, h - 24), tamanho=16, ancora="mm")
+
     # Painel de depuração no rodapé (tecla 'd')
     if depurar:
         status_mao = "Mão OK" if mao_detectada else "Sem Mão"
-        segurando = "Segurando Peça" if jogo.peca_ativa else "Livre"
+        segurando = f"Em mãos: {len(jogo.ativas)}"
         msg_dep = (f"{status_mao} | {segurando} | FPS: {fps:.0f} | "
                    f"Detecção: {100 * taxa_deteccao:.0f}%")
-        texto.add(msg_dep, (20, h - 16), tamanho=16, cor=(220, 220, 220), ancora="la", negrito=False)
-
+        texto.add(msg_dep, (20, h - 45), tamanho=16, cor=(220, 220, 220), ancora="la", negrito=False)

@@ -41,7 +41,7 @@ Certifique-se de ter o Python 3.10 ou superior instalado:
 pip install -r requirements.txt
 ```
 
-*(Dependências: `mediapipe`, `opencv-python`, `numpy`, `pillow`)*
+*(Dependências: `mediapipe`, `opencv-python`, `numpy`, `pillow` e `pygame-ce`)*
 
 O modelo `hand_landmarker.task` já se encontra na raiz do projeto (ou será baixado automaticamente se ausente).
 
@@ -95,7 +95,7 @@ Toda a lógica pura do jogo foi estruturada em `logica.py` sem chamadas de câme
 python testes.py
 ```
 
-Bateria de 10 testes cobrindo:
+A bateria cobre os comportamentos abaixo:
 1. Cálculo de distância euclidiana 2D;
 2. Razão normalizada da pinça invariante à profundidade;
 3. Suavização exponencial do cursor da mão;
@@ -114,11 +114,12 @@ Bateria de 10 testes cobrindo:
 ```
 TrabalhoDeepLearning/
 ├── hand_landmarker.task     # Modelo pré-treinado MediaPipe Tasks (8 MB)
-├── requirements.txt         # mediapipe, opencv-python, numpy, pillow
+├── requirements.txt         # mediapipe, opencv-python, numpy, pillow, pygame-ce
 ├── maos.py                  # Camada 1: Câmera, MediaPipe Tasks, rastreamento e esqueleto
 ├── logica.py                # Camada 2 e 3: Regras puras, geometria, snap magnético e estados
 ├── visual.py                # Camada 4: Fatiamento de peças, sombras, partículas, botões e HUD
 ├── quebra_cabeca.py         # Laço principal (Game Loop) integrando as 4 camadas
+├── audio_jogo.py            # Síntese e posicionamento estéreo dos efeitos
 ├── testes.py                # Testes unitários automatizados da lógica pura
 ├── gerar_assets.py          # Script gerador das artes originais em alta resolução
 └── assets/                  # Ilustrações temáticas completas das fases
@@ -129,13 +130,17 @@ TrabalhoDeepLearning/
 
 ---
 
-## 🔮 Continuidade na C3 (Evolução Futura)
+## Evolução no Conceito 3 (C3)
 
-Conforme orientação do edital, a aplicação foi projetada de forma modular para permitir evolução direta na avaliação do Conceito 3 (C3):
-- **Rotação de Peças com Dois Dedos:** Permitir que as peças comecem rotacionadas em 90°, 180° ou 270°, exigindo que o jogador gire a mão ou use o dedo médio para orientar a peça antes de encaixar.
-- **Modo Cooperativo (2 Mãos / 2 Jogadores):** Configurar `num_maos=2` para permitir que duas pessoas montem um quebra-cabeça de 16 ou 25 peças juntas na mesma câmera.
-- **Importação de Fotos Personalizadas:** Botão para capturar uma foto pela webcam ou carregar qualquer imagem do computador para gerar um quebra-cabeça na hora.
-- **Efeitos Sonoros Sintetizados:** Áudio espacial ao pegar, arrastar e encaixar peças com sucesso.
+```bash
+python quebra_cabeca.py --rotacao         # Modo individual com rotação
+python quebra_cabeca.py --coop --grade 4  # Duas mãos, 16 peças
+python quebra_cabeca.py --coop --grade 5  # Duas mãos, 25 peças
+```
 
----
+- **Rotação.** As peças começam em 90°, 180° ou 270°. Pegue com a pinça entre polegar e indicador, mantenha a pinça e toque o polegar com o dedo médio para girar 90° no sentido horário. Afaste o dedo médio antes de repetir. Solte a peça com a orientação correta perto do seu slot para encaixar.
+- **Cooperativo.** Duas pessoas podem jogar na mesma câmera, cada uma usando uma mão. Os cursores são numerados e cada jogador pode segurar sua própria peça. `--fase` seleciona a imagem inicial.
+- **Fotos.** Acione **Capturar [C]** para usar o quadro da webcam ou **Carregar [O]** para escolher um arquivo de imagem. Os botões respondem a pinça ou permanência do cursor. A foto é recortada ao centro e inicia uma partida com a grade do momento. O seletor usa Tkinter, incluído no instalador padrão do Python para Windows.
+- **Áudio.** Os sons de pegar, arrastar e encaixar são sintetizados e posicionados no estéreo conforme a posição horizontal da peça. Use `--sem-som` para silenciar. A saída MP4 do OpenCV grava apenas vídeo.
 
+Os testes sem câmera também cobrem o encaixe com orientação correta, a exclusividade das peças e a associação das mãos quando muda a ordem das detecções.

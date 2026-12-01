@@ -1,60 +1,92 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mediapipe", "opencv-python", "numpy", "pillow"]
+# dependencies = ["mediapipe", "opencv-python", "numpy", "pillow", "pygame-ce"]
 # ///
-"""Quebra-Cabeça Interativo com Visão Computacional (MediaPipe Hand Landmarker).
-
-Pegue e arraste as peças com o gesto de pinça entre o polegar e o indicador.
-Encaixe cada peça no seu respectivo slot no tabuleiro à direita.
-
-Controles e Teclas:
-  q / ESC : Sair da aplicação
-  e       : Exibir / ocultar esqueleto da mão
-  d       : Exibir / ocultar informações de depuração
-  r       : Reiniciar fase atual
-  h       : Exibir / ocultar dica translúcida (gabarito)
-  b       : Embaralhar peças soltas na bandeja
-  n       : Avançar diretamente para a próxima fase
-"""
-import time
+"""Quebra-Cabeça Interativo com Visão Computacional (MediaPipe Hand Landmarker)."""
 import cv2
 import numpy as np
+from PIL import Image, ImageOps
 
-from logica import CursorMao, JogoQuebraCabeca, razao_pinca
+from audio_jogo import AudioJogo
+from logica import (
+    CursorMao, DefinicaoFase, FASES_PADRAO, IdentificadorMaos, JogoQuebraCabeca, dist, razao_pinca,
+)
 from maos import (
-    INDICADOR_PONTA,
-    POLEGAR_PONTA,
-    Rastreador,
-    Saida,
-    argumentos,
-    desenhar_mao,
-    fonte_de,
+    INDICADOR_PONTA, MEDIO_BASE, MEDIO_PONTA, POLEGAR_PONTA, PULSO,
+    Rastreador, Saida, argumentos, desenhar_mao, fonte_de,
 )
 from visual import (
-    GerenciadorPecasVisuais,
-    TextoRender,
-    desenhar_botoes,
-    desenhar_cursor_mao,
-    desenhar_hud_completo,
-    desenhar_particulas,
-    desenhar_pecas,
-    desenhar_tabuleiro,
+    GerenciadorPecasVisuais, TextoRender, desenhar_botoes, desenhar_cursor_mao,
+    desenhar_hud_completo, desenhar_particulas, desenhar_pecas, desenhar_tabuleiro,
 )
+
+
+def opcoes(parser):
+    parser.add_argument("--fase", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--coop", action="store_true", help="Ativa duas mãos e peças rotacionadas")
+    parser.add_argument("--grade", type=int, choices=(4, 5), default=4,
+                        help="Lado da grade cooperativa (4 = 16, 5 = 25 peças)")
+    parser.add_argument("--rotacao", action="store_true", help="Ativa rotação também no modo individual")
+    parser.add_argument("--sem-som", action="store_true")
+
+
+def escolher_foto():
+    from tkinter import Tk, filedialog
+
+    janela = Tk()
+    try:
+        janela.withdraw()
+        janela.attributes("-topmost", True)
+        caminho = filedialog.askopenfilename(parent=janela, title="Escolha uma imagem")
+        if not caminho:
+            return None
+        with Image.open(caminho) as arquivo:
+            foto = ImageOps.exif_transpose(arquivo).convert("RGB")
+            foto = ImageOps.fit(foto, (600, 600), method=Image.Resampling.LANCZOS)
+            return cv2.cvtColor(np.asarray(foto), cv2.COLOR_RGB2BGR)
+    finally:
+        janela.destroy()
+
+
+def aplicar_foto(jogo, visuais, imagem):
+    h, w = imagem.shape[:2]
+    lado = min(h, w)
+    x, y = (w - lado) // 2, (h - lado) // 2
+    foto = cv2.resize(imagem[y:y + lado, x:x + lado], (600, 600))
+    visuais.definir_foto(foto)
+    fase = jogo.fase_atual
+    jogo.fases = [DefinicaoFase(1, f"Foto personalizada ({fase.colunas}x{fase.linhas})", "foto",
+                              fase.linhas, fase.colunas)]
+    jogo.pontos = 0
+    jogo.tempo_total = 0.0
+    jogo.iniciar_fase(0)
+
+
+def atualizar_cursor(cursor, mao, t):
+    if mao is None:
+        cursor.atualizar(None, None, t)
+        return
+    polegar = mao[POLEGAR_PONTA]
+    ponto = tuple((polegar + mao[INDICADOR_PONTA]) / 2)
+    palma = max(dist(mao[PULSO], mao[MEDIO_BASE]), 1e-5)
+    cursor.atualizar(ponto, razao_pinca(mao), t, dist(polegar, mao[MEDIO_PONTA]) / palma)
 
 
 def main():
-    args = argumentos(
-        __doc__.splitlines()[0],
-        extras=lambda ap: ap.add_argument(
-            "--fase", type=int, default=1, help="Fase inicial (1, 2 ou 3)"
-        ),
-    )
-
-    rastreador = Rastreador(num_maos=1, confianca=0.35)
-    gerenciador_visuais = GerenciadorPecasVisuais()
+    args = argumentos(__doc__.splitlines()[0], extras=opcoes)
+    quantidade = 2 if args.coop else 1
+    rastreador = Rastreador(num_maos=quantidade, confianca=0.35)
+    identificador = IdentificadorMaos(quantidade)
+    cursores = [CursorMao() for _ in range(quantidade)]
+    visuais = GerenciadorPecasVisuais()
     texto = TextoRender()
-    cursor = CursorMao(alpha=0.5, limiar_fechar=0.32, limiar_abrir=0.52)
     saida = Saida(args, "Quebra-Cabeca Interativo com Visao Computacional")
+    audio = AudioJogo(not args.sem_som and not args.saida)
+    fases = FASES_PADRAO
+    if args.coop:
+        grade = args.grade
+        fases = [DefinicaoFase(f.numero, f"Cooperativo · {grade}x{grade} · {f.titulo.split(': ', 1)[-1].split(' (')[0]}",
+                               f.imagem_nome, grade, grade) for f in fases]
 
     jogo = None
     esqueleto = True
@@ -62,108 +94,74 @@ def main():
     t_ant = 0.0
     fps = 30.0
     taxa_deteccao = 1.0
+    mensagem = ""
+    mensagem_ate = 0.0
 
     try:
-        quadro_count = 0
-        for quadro, t in fonte_de(args):
-            quadro_count += 1
-            if args.max_quadros and quadro_count > args.max_quadros:
+        for numero_quadro, (original, t) in enumerate(fonte_de(args), 1):
+            if args.max_quadros and numero_quadro > args.max_quadros:
                 break
 
-            h, w = quadro.shape[:2]
+            h, w = original.shape[:2]
             if jogo is None:
-                jogo = JogoQuebraCabeca(largura_tela=w, altura_tela=h)
-                if args.fase in (1, 2, 3):
+                jogo = JogoQuebraCabeca(w, h, fases, rotacionar=args.rotacao or args.coop,
+                                       fotos=not args.saida)
+                if args.fase != 1:
                     jogo.iniciar_fase(args.fase - 1)
+                if args.video:
+                    jogo.botoes = [b for b in jogo.botoes if b.id != "capturar"]
 
             dt = min(max(t - t_ant, 1e-3), 0.1)
             fps = 0.90 * fps + 0.10 / dt
             t_ant = t
 
-            # -----------------------------------------------------------------
-            # 1. PERCEPÇÃO: MediaPipe detecta os 21 pontos da mão no quadro
-            # -----------------------------------------------------------------
-            maos = rastreador.processar(quadro, t)
-            mao = maos[0] if maos else None
-            taxa_deteccao = 0.96 * taxa_deteccao + 0.04 * (mao is not None)
+            deteccoes = rastreador.processar(original, t)
+            maos = identificador.associar(deteccoes, t) if args.coop else [next(iter(deteccoes), None)]
+            taxa_deteccao = 0.96 * taxa_deteccao + 0.04 * bool(deteccoes)
+            for cursor, mao in zip(cursores, maos):
+                atualizar_cursor(cursor, mao, t)
+            jogo.atualizar_maos(cursores, t, dt)
+            audio.tocar(jogo.eventos_sonoros, w)
 
-            # -----------------------------------------------------------------
-            # 2. INTERPRETAÇÃO: Ponto médio dos dedos vira cursor; pinça vira clique
-            # -----------------------------------------------------------------
-            if mao is not None:
-                ponto_pinça = (
-                    (mao[POLEGAR_PONTA][0] + mao[INDICADOR_PONTA][0]) / 2.0,
-                    (mao[POLEGAR_PONTA][1] + mao[INDICADOR_PONTA][1]) / 2.0,
-                )
-                razao = razao_pinca(mao)
-            else:
-                ponto_pinça = None
-                razao = None
+            quadro = (original * 0.58).astype(np.uint8)
+            if esqueleto:
+                for mao in deteccoes:
+                    desenhar_mao(quadro, mao)
 
-            cursor.atualizar(ponto_pinça, razao, t)
-
-            # -----------------------------------------------------------------
-            # 3. JOGO: Regras do quebra-cabeça, arrasto, snap magnético e botões
-            # -----------------------------------------------------------------
-            jogo.atualizar(cursor, t, dt)
-
-            # -----------------------------------------------------------------
-            # 4. SAÍDA VISUAL: Renderização em camadas com acabamento profissional
-            # -----------------------------------------------------------------
-            # Escurece levemente o fundo da câmera para dar destaque às peças e tabuleiro
-            quadro[:] = (quadro * 0.58).astype(np.uint8)
-
-            # Esqueleto da mão
-            if esqueleto and mao is not None:
-                desenhar_mao(quadro, mao)
-
-            # Tabuleiro alvo e grade
-            desenhar_tabuleiro(quadro, jogo, gerenciador_visuais)
-
-            # Peças com sombras projetadas e relevo
-            desenhar_pecas(quadro, jogo, gerenciador_visuais, cursor.pos)
-
-            # Partículas de comemoração ao encaixar
+            desenhar_tabuleiro(quadro, jogo, visuais)
+            desenhar_pecas(quadro, jogo, visuais, [cursor.pos for cursor in cursores])
             desenhar_particulas(quadro, jogo.particulas, t)
-
-            # Botões virtuais na tela
-            botoes_visiveis = [
-                btn for btn in jogo.botoes
-                if btn.id != "proxima" or jogo.estado == "fase_concluida"
-            ]
-            desenhar_botoes(quadro, botoes_visiveis, texto)
-
-            # Cursor da mão no ponto de pinça
-            desenhar_cursor_mao(
-                quadro,
-                cursor.pos,
-                cursor.pinçando,
-                jogo.peca_ativa is not None,
-                cursor.razao_atual,
-            )
-
-            # HUD superior e depuração
-            desenhar_hud_completo(
-                quadro,
-                jogo,
-                texto,
-                mao is not None,
-                cursor.pos,
-                fps,
-                depurar,
-                taxa_deteccao,
-            )
-
-            # Renderiza os textos tipográficos com Pillow
+            desenhar_botoes(quadro, [
+                botao for botao in jogo.botoes
+                if botao.id != "proxima" or jogo.estado == "fase_concluida"
+            ], texto)
+            for i, cursor in enumerate(cursores):
+                desenhar_cursor_mao(quadro, cursor.pos, cursor.pinçando, i in jogo.ativas,
+                                    cursor.razao_atual, jogador=i + 1)
+            desenhar_hud_completo(quadro, jogo, texto, bool(deteccoes), cursores[0].pos,
+                                  fps, depurar, taxa_deteccao)
+            if t < mensagem_ate:
+                texto.add(mensagem, (w // 2, h * 0.18), tamanho=17, ancora="mm", cor=(255, 220, 120))
             texto.desenhar(quadro)
-
-            # Atualiza a janela ou salva no vídeo
             if not saida.mostrar(quadro):
                 break
 
-            # Tratamento de teclas de atalho
             tecla = saida.tecla
-            if tecla == ord("e"):
+            acao = jogo.acao_pendente or {ord("c"): "capturar", ord("o"): "carregar"}.get(tecla)
+            jogo.acao_pendente = None
+
+            if acao == "capturar" and not args.video:
+                aplicar_foto(jogo, visuais, original)
+            elif acao == "carregar":
+                try:
+                    foto = escolher_foto()
+                    if foto is not None:
+                        aplicar_foto(jogo, visuais, foto)
+                except Exception as erro:
+                    print(f"Falha ao abrir imagem: {erro}")
+                    mensagem = "Não foi possível abrir a imagem."
+                    mensagem_ate = t + 4
+            elif tecla == ord("e"):
                 esqueleto = not esqueleto
             elif tecla == ord("d"):
                 depurar = not depurar
@@ -173,13 +171,13 @@ def main():
                 jogo.mostrar_dica = not jogo.mostrar_dica
             elif tecla == ord("b"):
                 jogo.embaralhar_pecas_soltas()
-            elif tecla == ord("n"):
-                if jogo.fase_idx + 1 < len(jogo.fases):
-                    jogo.iniciar_fase(jogo.fase_idx + 1)
+            elif tecla == ord("n") and jogo.fase_idx + 1 < len(jogo.fases):
+                jogo.iniciar_fase(jogo.fase_idx + 1)
     finally:
+        audio.fechar()
+        rastreador.detector.close()
         saida.fechar()
 
 
 if __name__ == "__main__":
     main()
-

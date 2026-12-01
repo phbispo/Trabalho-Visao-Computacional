@@ -6,6 +6,8 @@ import math
 from logica import (
     BotaoVirtual,
     CursorMao,
+    DefinicaoFase,
+    IdentificadorMaos,
     JogoQuebraCabeca,
     Peca,
     dist,
@@ -280,6 +282,69 @@ def test_cronometro_para_na_conclusao():
     jogo.atualizar(CursorMao(), 2.0, 1.0)
     assert jogo.tempo_fase == 0.0
     assert jogo.tempo_total == 0.0
+
+
+def test_c3_rotacao_exige_reabrir_medio_e_alinhar_peca():
+    jogo = JogoQuebraCabeca(seed=42, rotacionar=True)
+    assert all(p.rotacao in (90, 180, 270) for p in jogo.pecas)
+    peca = jogo.pecas[0]
+    peca.rotacao = 270
+    cursor = CursorMao(alpha=1, debounce_quadros=1)
+    origem = (peca.x, peca.y)
+    alvo = (peca.slot_x, peca.slot_y)
+
+    for quadro, (posicao, pinca, medio) in enumerate([
+        (origem, 0.2, 1), (alvo, 0.2, 1), (alvo, 0.8, 1),
+        (alvo, 0.2, 1), (alvo, 0.2, 0.2), (alvo, 0.2, 0.2),
+    ]):
+        cursor.atualizar(posicao, pinca, quadro * 0.03, medio)
+        jogo.atualizar(cursor, quadro * 0.03, 0.03)
+        assert not peca.encaixada
+    assert peca.rotacao == 0
+
+    cursor.atualizar(alvo, 0.8, 0.18)
+    jogo.atualizar(cursor, 0.18, 0.03)
+    assert peca.encaixada
+    assert jogo.eventos_sonoros == [("encaixar", 0, peca.slot_x)]
+
+
+def test_c3_duas_maos_nao_compartilham_peca():
+    for grade in (4, 5):
+        fase = DefinicaoFase(1, "Coop", "puzzle.png", grade, grade)
+        jogo = JogoQuebraCabeca(fases=[fase], seed=42, rotacionar=True)
+        assert len(jogo.pecas) == grade ** 2
+        a, b = jogo.pecas[:2]
+        cursores = [CursorMao(alpha=1, debounce_quadros=1) for _ in range(2)]
+        for cursor in cursores:
+            cursor.atualizar((a.x, a.y), 0.2, 0)
+        jogo.atualizar_maos(cursores, 0, 0.03)
+        assert jogo.ativas == {0: a}
+
+        cursores[0].atualizar(None, None, 0.1)
+        cursores[1].atualizar((b.x, b.y), 0.2, 0.1)
+        jogo.atualizar_maos(cursores, 0.1, 0.03)
+        assert jogo.ativas == {0: a, 1: b}
+
+        a.rotacao = 0
+        a.x, a.y = a.slot_x, a.slot_y
+        cursores[0].atualizar(None, None, 0.5)
+        jogo.atualizar_maos(cursores, 0.5, 0.03)
+        assert jogo.ativas == {1: b}
+        assert not a.segurada and not a.encaixada
+
+
+def test_c3_identidade_resiste_a_troca_de_ordem_e_oclusao():
+    def mao(x):
+        pontos = [(x, 100)] * 21
+        pontos[0] = (x, 140)
+        return pontos
+
+    esquerda, direita = mao(100), mao(500)
+    trilhas = IdentificadorMaos(2)
+    assert trilhas.associar([esquerda, direita], 0) == [esquerda, direita]
+    assert trilhas.associar([direita, esquerda], 0.03) == [esquerda, direita]
+    assert trilhas.associar([direita], 0.06) == [None, direita]
+    assert trilhas.associar([direita, esquerda], 0.09) == [esquerda, direita]
 
 
 if __name__ == "__main__":

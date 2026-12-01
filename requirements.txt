@@ -2,4 +2,4 @@ mediapipe
 opencv-python
 numpy
 pillow
-
+pygame-ce
